@@ -1,0 +1,222 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#0b0b0d">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="Art Fetcher">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="apple-touch-icon" href="apple-touch-icon.png">
+<title>Art Fetcher</title>
+<style>
+:root{color-scheme:light dark;--bg:#fff;--fg:#111;--mu:#777;--card:#f2f2f4;--ac:#0a7aff}
+@media(prefers-color-scheme:dark){:root{--bg:#0b0b0d;--fg:#f2f2f2;--card:#1b1b1f}}
+*{box-sizing:border-box}[hidden]{display:none!important}
+body{margin:0;background:var(--bg);color:var(--fg);font:16px -apple-system,system-ui,sans-serif;padding:env(safe-area-inset-top) 14px calc(env(safe-area-inset-bottom) + 24px)}
+header{display:flex;align-items:baseline;gap:8px;padding:12px 0}
+h1{font-size:22px;margin:0}#ver{color:var(--mu);font-size:12px}
+nav{display:flex;gap:6px;margin-bottom:12px}nav button{flex:1}
+button,.btn{background:var(--card);color:var(--fg);border:0;border-radius:10px;padding:11px 14px;font:inherit;display:inline-block;text-align:center}
+nav .on,.pri{background:var(--ac);color:#fff}
+textarea,select{width:100%;background:var(--card);color:var(--fg);border:0;border-radius:10px;padding:10px;font:inherit;margin:8px 0}
+textarea{min-height:130px}
+.mu{color:var(--mu);font-size:13px}.row{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:6px}
+#st{margin:10px 0;min-height:18px;color:var(--mu);font-size:13px}
+.c{display:flex;gap:10px;background:var(--card);border-radius:12px;padding:10px;margin:10px 0}
+.c img,.ph{width:76px;height:76px;object-fit:cover;border-radius:6px;background:#8883;flex:none}
+.g{min-width:0;flex:1}.g b{display:block;overflow-wrap:anywhere}
+.g button{padding:6px 12px;font-size:14px}.g a{color:var(--ac);font-size:14px}
+.pill{font-size:12px;padding:3px 8px;border-radius:99px;background:#8884}
+.matched{background:#1f9d55;color:#fff}.low-confidence{background:#d98a00;color:#fff}.notfound{background:#c0392b;color:#fff}
+</style>
+</head>
+<body>
+<header><h1>Art Fetcher</h1><span id="ver"></span></header>
+<nav><button data-t="p" class="on">Placards</button><button data-t="a">Albums</button></nav>
+<div id="st"></div>
+
+<section id="p">
+  <label class="btn pri">Choose placard photos<input id="f" type="file" accept="image/*" multiple hidden></label>
+  <p class="mu">Reads each placard, finds the artwork (Met, Art Institute of Chicago, Cleveland, then Wikimedia Commons), and lists the best-resolution match. Tap Save to send it to Photos or Files. Photos already processed are skipped on re-run.</p>
+  <div class="row"><button class="x">Export CSV</button><button class="clr">Clear history</button></div>
+  <div id="lp"></div>
+</section>
+
+<section id="a" hidden>
+  <textarea id="txt" placeholder="One per line, e.g.&#10;Radiohead - Reckoner&#10;Kendrick Lamar - Alright"></textarea>
+  <select id="fmt">
+    <option value="as">Format: Artist - Song</option>
+    <option value="st">Format: Song - Artist</option>
+    <option value="aa">Format: Artist - Album</option>
+  </select>
+  <button id="go" class="pri">Find album covers</button>
+  <p class="mu">Songs from the same album collapse into one cover. Covers are requested at up to 3000×3000.</p>
+  <div class="row"><button class="x">Export CSV</button><button class="clr">Clear history</button></div>
+  <div id="la"></div>
+</section>
+
+<script src="https://cdn.jsdelivr.net/npm/tesseract.js@5.1.1/dist/tesseract.min.js"></script>
+<script>
+const VER='1.0.0'; // keep in sync with sw.js
+const $=s=>document.querySelector(s), sleep=ms=>new Promise(r=>setTimeout(r,ms)), enc=encodeURIComponent;
+const esc=s=>String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const norm=s=>(s||'').toLowerCase().normalize('NFKD').replace(/[^a-z0-9 ]/g,' ').replace(/\s+/g,' ').trim();
+const san=s=>(s||'unknown').normalize('NFKD').replace(/[\u0300-\u036f]/g,'').replace(/[<>:"\/\\|?*\x00-\x1f]/g,'').replace(/\s+/g,' ').trim().slice(0,120)||'unknown';
+const THR=.6; // match-confidence threshold
+let log={}; try{log=JSON.parse(localStorage.getItem('log')||'{}')}catch{}
+const persist=()=>{try{localStorage.setItem('log',JSON.stringify(log))}catch{}};
+let tab='p', wl;
+$('#ver').textContent='v'+VER;
+const say=m=>$('#st').textContent=m;
+async function lock(){try{wl=await navigator.wakeLock?.request('screen')}catch{}}
+
+// Bigram similarity (0-1) for fuzzy name/title matching
+function sim(a,b){a=norm(a);b=norm(b);if(!a||!b)return 0;if(a===b)return 1;if(a.includes(b)||b.includes(a))return .9;
+  const bg=s=>{const m=new Map();for(let i=0;i<s.length-1;i++){const g=s.slice(i,i+2);m.set(g,(m.get(g)||0)+1)}return m};
+  const x=bg(a),y=bg(b);let o=0;x.forEach((v,k)=>{o+=Math.min(v,y.get(k)||0)});return 2*o/((a.length+b.length-2)||1)}
+
+// Polite JSON fetch: delay + never throws
+async function jget(u){await sleep(500);try{const r=await fetch(u);if(!r.ok)throw new Error(r.status);return await r.json()}catch(e){console.warn(u,e);return null}}
+
+// ---------- Placard parsing (heuristic; leaves blanks rather than guessing) ----------
+const MED=['oil on canvas','oil on panel','oil on wood','acrylic','watercolor','gouache','tempera','bronze','marble','terracotta','ceramic','porcelain','ink on paper','charcoal','pastel','lithograph','etching','engraving','woodcut','photograph','gelatin silver','graphite','silk','textile','glass','mixed media'];
+const MUS={'metropolitan museum':'met','the met':'met','art institute of chicago':'aic','cleveland museum':'cma'};
+function parse(t){
+  const o={artist:'',title:'',museum:''}, low=t.toLowerCase();
+  for(const k in MUS) if(low.includes(k)){o.museum=MUS[k];break}
+  const L=t.split('\n').map(s=>s.trim()).filter(s=>s.replace(/[^a-z0-9]/gi,'').length>=3);
+  const isMed=s=>MED.some(m=>s.toLowerCase().includes(m));
+  const bio=s=>/^[A-Za-z .-]{3,30},?\s*(b\.|born)?\s*\d{4}(\s*[–-]\s*\d{2,4})?$/i.test(s)&&/(b\.|born|\d{4}\s*[–-])/i.test(s); // "French, 1840–1926"
+  const name=s=>{const w=s.split(/\s+/);return w.length<=5&&!/\d/.test(s)&&!isMed(s)};
+  const i=L.slice(0,4).findIndex(name);
+  if(i>=0) o.artist=L[i].replace(/[,. ]+$/,'');
+  for(const s of L.slice(i+1)){
+    if(bio(s)) continue;
+    const c=s.replace(/,?\s*(c\.\s*)?\d{3,4}(\s*[–-]\s*\d{3,4})?\.?$/,'').trim();
+    if(!c||isMed(c)||MUS[c.toLowerCase()]) continue;
+    o.title=c.replace(/^["'“”]+|["'“”]+$/g,''); break;
+  }
+  return o;
+}
+
+// ---------- Museum / Wikimedia searches. Each returns candidate objects, never throws ----------
+const Q=(a,t)=>enc([a,t].filter(Boolean).join(' '));
+const S={
+  async met(a,t){const r=await jget('https://collectionapi.metmuseum.org/public/collection/v1/search?hasImages=true&q='+Q(a,t));const out=[];
+    for(const id of (r?.objectIDs||[]).slice(0,4)){const d=await jget('https://collectionapi.metmuseum.org/public/collection/v1/objects/'+id);
+      if(d?.primaryImage) out.push({artist:d.artistDisplayName,title:d.title,url:d.primaryImage,thumb:d.primaryImageSmall,src:'Met API',page:d.objectURL})}
+    return out},
+  async aic(a,t){const r=await jget('https://api.artic.edu/api/v1/artworks/search?limit=4&fields=id,title,artist_display,image_id&q='+Q(a,t));const out=[];
+    for(const x of r?.data||[]){if(!x.image_id)continue;const b='https://www.artic.edu/iiif/2/'+x.image_id,i=await jget(b+'/info.json');
+      out.push({artist:x.artist_display,title:x.title,url:b+'/full/full/0/default.jpg',thumb:b+'/full/300,/0/default.jpg',w:i?.width,h:i?.height,src:'Art Institute of Chicago',page:'https://www.artic.edu/artworks/'+x.id})}
+    return out},
+  async cma(a,t){const r=await jget('https://openaccess-api.clevelandart.org/api/artworks/?has_image=1&limit=4&q='+Q(a,t));const out=[];
+    for(const x of r?.data||[]){const im=x.images||{},b=im.full||im.print||im.web;if(!b?.url)continue;
+      out.push({artist:x.creators?.[0]?.description||'',title:x.title,url:b.url,thumb:im.web?.url,w:+b.width||0,h:+b.height||0,src:'Cleveland Museum of Art API',page:x.url})}
+    return out},
+  async wiki(a,t){const r=await jget('https://commons.wikimedia.org/w/api.php?origin=*&action=query&format=json&generator=search&gsrnamespace=6&gsrlimit=4&prop=imageinfo&iiprop=url|size|mime&iiurlwidth=300&gsrsearch='+Q(a,t));const out=[];
+    for(const p of Object.values(r?.query?.pages||{})){const i=p.imageinfo?.[0];if(!i||!/^image\/(jpeg|png)$/.test(i.mime))continue;
+      out.push({title:p.title.replace(/^File:|\.\w+$/g,''),url:i.url,thumb:i.thumburl,w:i.width,h:i.height,src:'Wikimedia Commons',page:i.descriptionurl})}
+    return out}
+};
+// Confidence: artist + title similarity (Commons has no artist field, so check the surname appears in the file title)
+function conf(c,a,t){const st=sim(t,c.title),sa=c.artist==null?(norm(c.title).includes(norm(a).split(' ').pop())?1:0):sim(a,c.artist);
+  return a&&t?.4*sa+.6*st:Math.max(sa,st)}
+async function findArt(a,t,hint){
+  const order=['met','aic','cma'];if(order.includes(hint)){order.splice(order.indexOf(hint),1);order.unshift(hint)}order.push('wiki');
+  let best=null;
+  for(const k of order){let c=[];try{c=await S[k](a,t)}catch(e){console.warn(e)}
+    c.forEach(x=>x.conf=conf(x,a,t));
+    c.sort((p,q)=>q.conf-p.conf||Math.max(q.w||0,q.h||0)-Math.max(p.w||0,p.h||0));
+    if(c[0]&&(!best||c[0].conf>best.conf)) best=c[0];
+    if(best&&best.conf>=THR) break;
+  }
+  return best;
+}
+
+// ---------- Placard batch ----------
+async function placards(files){
+  await lock(); let w;
+  try{
+    for(const f of files){
+      const key='p:'+f.name+':'+f.size; if(log[key]) continue; // resumable
+      say('Reading '+f.name+'…');
+      w=w||await Tesseract.createWorker('eng',1,{logger:m=>m.status&&say(m.status+' '+Math.round((m.progress||0)*100)+'%')});
+      let text='';
+      try{const b=await createImageBitmap(f),s=Math.min(1,2000/Math.max(b.width,b.height)),cv=document.createElement('canvas');
+        cv.width=b.width*s;cv.height=b.height*s;cv.getContext('2d').drawImage(b,0,0,cv.width,cv.height);text=(await w.recognize(cv)).data.text}catch(e){console.warn(e)}
+      const p=parse(text), row={key,kind:'p',input:f.name,artist:p.artist,title:p.title,status:'not found',note:''};
+      if(!p.artist&&!p.title) row.note='OCR text unreadable';
+      else{
+        say('Searching: '+(p.artist||'?')+' – '+(p.title||'?'));
+        const m=await findArt(p.artist,p.title,p.museum);
+        if(m){const le=Math.max(m.w||0,m.h||0);
+          Object.assign(row,{artist:m.artist?m.artist.split('\n')[0]:p.artist,title:m.title,src:m.src,page:m.page,url:m.url,thumb:m.thumb,res:m.w?m.w+'×'+m.h:'',status:m.conf>=THR?'matched':'low-confidence'});
+          row.note=(m.conf<THR?'confidence '+m.conf.toFixed(2)+'; check by hand. ':'')+(le&&le<2000?'only '+le+'px available':'');
+        } else row.note='no results from any source';
+      }
+      log[key]=row;persist();render();
+    }
+  }finally{if(w)await w.terminate();wl?.release();say('Done')}
+}
+
+// ---------- Album batch (iTunes Search API: artwork up to 3000px) ----------
+async function albums(text,fmt){
+  await lock();
+  try{
+    for(const line of text.split('\n').map(s=>s.trim()).filter(Boolean)){
+      const key='a:'+fmt+':'+line; if(log[key]) continue;
+      const parts=line.split(/\s+[-–—]\s+|\t/), row={key,kind:'a',input:line,status:'not found',note:''};
+      if(parts.length<2) row.note='Could not split into two parts with " - "';
+      else{
+        const [artist,item]=fmt==='st'?[parts[1],parts[0]]:[parts[0],parts.slice(1).join(' - ')], alb=fmt==='aa';
+        say('Searching: '+line);
+        const r=await jget(`https://itunes.apple.com/search?media=music&entity=${alb?'album':'song'}&limit=5&term=${enc(artist+' '+item)}`);
+        let best=null,bs=0;
+        for(const x of r?.results||[]){const s=.4*sim(artist,x.artistName)+.6*sim(item,alb?x.collectionName:x.trackName);if(s>bs){bs=s;best=x}}
+        if(best?.artworkUrl100){
+          const big=best.artworkUrl100.replace(/\d+x\d+bb/,'3000x3000bb');
+          Object.assign(row,{artist:best.artistName,title:best.collectionName,src:'iTunes Search API',page:best.collectionViewUrl,url:big,thumb:best.artworkUrl100.replace(/\d+x\d+bb/,'300x300bb'),status:bs>=THR?'matched':'low-confidence'});
+          if(bs<THR) row.note='confidence '+bs.toFixed(2)+'; check by hand';
+          else if(Object.values(log).some(o=>o.kind==='a'&&!o.dup&&o.url===big)){row.dup=true;row.note='same album as an earlier track'}
+        } else row.note='no results';
+      }
+      log[key]=row;persist();render();
+    }
+  }finally{wl?.release();say('Done')}
+}
+
+// ---------- Save (iOS share sheet -> Photos / Files) ----------
+async function saveRow(key){
+  const r=log[key];let blob;
+  try{const resp=await fetch(r.url);if(!resp.ok)throw 0;blob=await resp.blob()}
+  catch{window.open(r.url,'_blank');say('Direct download blocked by the site. Opened the image: press and hold it, then Save.');return}
+  try{const b=await createImageBitmap(blob);r.res=b.width+'×'+b.height;persist();render()}catch{}
+  const name=san(r.artist+' - '+r.title)+(blob.type.includes('png')?'.png':'.jpg'), file=new File([blob],name,{type:blob.type||'image/jpeg'});
+  if(navigator.canShare?.({files:[file]})){try{await navigator.share({files:[file]});return}catch(e){if(e.name==='AbortError')return}}
+  const a=document.createElement('a');a.href=URL.createObjectURL(file);a.download=name;a.click();
+}
+
+// ---------- UI ----------
+const card=r=>`<div class="c">${r.thumb?`<img loading="lazy" src="${esc(r.thumb)}">`:'<div class="ph"></div>'}<div class="g"><b>${esc(r.title||r.input)}</b><div class="mu">${esc(r.artist)}</div><div class="mu">${esc([r.src,r.res].filter(Boolean).join(' · '))}</div><div class="mu">${esc(r.note)}</div><div class="row"><span class="pill ${r.status.replace(' ','')}">${r.status}</span>${r.url&&r.status!=='not found'?`<button data-s="${esc(r.key)}">${r.status==='matched'?'Save':'Save anyway'}</button>`:''}${r.page?`<a href="${esc(r.page)}" target="_blank" rel="noopener">Source</a>`:''}</div></div></div>`;
+function render(){for(const k of ['p','a'])$('#l'+k).innerHTML=Object.values(log).filter(r=>r.kind===k&&!r.dup).reverse().map(card).join('')||'<p class="mu">Nothing yet.</p>'}
+function exportCsv(){
+  const H=[tab==='p'?'placard_filename':'playlist_line','matched_artist','matched_title','source','source_url','resolution','status','note'], q=v=>'"'+String(v??'').replace(/"/g,'""')+'"';
+  const csv=[H.join(','),...Object.values(log).filter(r=>r.kind===tab).map(r=>[r.input,r.artist,r.title,r.src,r.page||r.url,r.res,r.status,r.note].map(q).join(','))].join('\n');
+  const f=new File([csv],tab==='p'?'museum_art_log.csv':'album_art_log.csv',{type:'text/csv'});
+  if(navigator.canShare?.({files:[f]})) navigator.share({files:[f]}).catch(()=>{});
+  else{const a=document.createElement('a');a.href=URL.createObjectURL(f);a.download=f.name;a.click()}
+}
+document.querySelectorAll('nav button').forEach(b=>b.onclick=()=>{tab=b.dataset.t;document.querySelectorAll('nav button').forEach(x=>x.classList.toggle('on',x===b));$('#p').hidden=tab!=='p';$('#a').hidden=tab!=='a'});
+document.querySelectorAll('.x').forEach(b=>b.onclick=exportCsv);
+document.querySelectorAll('.clr').forEach(b=>b.onclick=()=>{if(confirm('Clear history for this tab?')){for(const k in log)if(log[k].kind===tab)delete log[k];persist();render()}});
+document.addEventListener('click',e=>{const k=e.target.dataset?.s;if(k)saveRow(k)});
+$('#f').onchange=e=>{const fs=[...e.target.files];e.target.value='';placards(fs)};
+$('#go').onclick=()=>albums($('#txt').value,$('#fmt').value);
+render();
+if('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(()=>{});
+</script>
+</body>
+</html>
