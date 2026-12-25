@@ -29,6 +29,7 @@ textarea{min-height:130px}
 .g{min-width:0;flex:1}.g b{display:block;overflow-wrap:anywhere}
 .g button{padding:6px 12px;font-size:14px}.g a{color:var(--ac);font-size:14px}
 .pill{font-size:12px;padding:3px 8px;border-radius:99px;background:#8884}
+.drop{outline:2px dashed var(--ac);outline-offset:4px;border-radius:12px}
 .matched{background:#1f9d55;color:#fff}.low-confidence{background:#d98a00;color:#fff}.notfound{background:#c0392b;color:#fff}
 </style>
 </head>
@@ -39,7 +40,7 @@ textarea{min-height:130px}
 
 <section id="p">
   <label class="btn pri">Choose placard photos<input id="f" type="file" accept="image/*" multiple hidden></label>
-  <p class="mu">Reads each placard, finds the artwork (Met, Art Institute of Chicago, Cleveland, then Wikimedia Commons), and lists the best-resolution match. Tap Save to send it to Photos or Files. Photos already processed are skipped on re-run.</p>
+  <p class="mu">Reads each placard, finds the artwork (Met, Art Institute of Chicago, Cleveland, then Wikimedia Commons), and lists the best-resolution match. Tap Save to send it to Photos or Files. Photos already processed are skipped on re-run. You can also drag photos onto this tab; drop one onto an existing entry to replace that entry.</p>
   <div class="row"><button class="x">Export CSV</button><button class="clr">Clear history</button></div>
   <div id="lp"></div>
 </section>
@@ -59,7 +60,7 @@ textarea{min-height:130px}
 
 <script src="https://cdn.jsdelivr.net/npm/tesseract.js@5.1.1/dist/tesseract.min.js"></script>
 <script>
-const VER='1.0.0'; // keep in sync with sw.js
+const VER='1.1.0'; // keep in sync with sw.js
 const $=s=>document.querySelector(s), sleep=ms=>new Promise(r=>setTimeout(r,ms)), enc=encodeURIComponent;
 const esc=s=>String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 const norm=s=>(s||'').toLowerCase().normalize('NFKD').replace(/[^a-z0-9 ]/g,' ').replace(/\s+/g,' ').trim();
@@ -200,7 +201,7 @@ async function saveRow(key){
 }
 
 // ---------- UI ----------
-const card=r=>`<div class="c">${r.thumb?`<img loading="lazy" src="${esc(r.thumb)}">`:'<div class="ph"></div>'}<div class="g"><b>${esc(r.title||r.input)}</b><div class="mu">${esc(r.artist)}</div><div class="mu">${esc([r.src,r.res].filter(Boolean).join(' · '))}</div><div class="mu">${esc(r.note)}</div><div class="row"><span class="pill ${r.status.replace(' ','')}">${r.status}</span>${r.url&&r.status!=='not found'?`<button data-s="${esc(r.key)}">${r.status==='matched'?'Save':'Save anyway'}</button>`:''}${r.page?`<a href="${esc(r.page)}" target="_blank" rel="noopener">Source</a>`:''}</div></div></div>`;
+const card=r=>`<div class="c" data-k="${esc(r.key)}">${r.thumb?`<img loading="lazy" src="${esc(r.thumb)}">`:'<div class="ph"></div>'}<div class="g"><b>${esc(r.title||r.input)}</b><div class="mu">${esc(r.artist)}</div><div class="mu">${esc([r.src,r.res].filter(Boolean).join(' · '))}</div><div class="mu">${esc(r.note)}</div><div class="row"><span class="pill ${r.status.replace(' ','')}">${r.status}</span>${r.url&&r.status!=='not found'?`<button data-s="${esc(r.key)}">${r.status==='matched'?'Save':'Save anyway'}</button>`:''}${r.page?`<a href="${esc(r.page)}" target="_blank" rel="noopener">Source</a>`:''}</div></div></div>`;
 function render(){for(const k of ['p','a'])$('#l'+k).innerHTML=Object.values(log).filter(r=>r.kind===k&&!r.dup).reverse().map(card).join('')||'<p class="mu">Nothing yet.</p>'}
 function exportCsv(){
   const H=[tab==='p'?'placard_filename':'playlist_line','matched_artist','matched_title','source','source_url','resolution','status','note'], q=v=>'"'+String(v??'').replace(/"/g,'""')+'"';
@@ -213,6 +214,17 @@ document.querySelectorAll('nav button').forEach(b=>b.onclick=()=>{tab=b.dataset.
 document.querySelectorAll('.x').forEach(b=>b.onclick=exportCsv);
 document.querySelectorAll('.clr').forEach(b=>b.onclick=()=>{if(confirm('Clear history for this tab?')){for(const k in log)if(log[k].kind===tab)delete log[k];persist();render()}});
 document.addEventListener('click',e=>{const k=e.target.dataset?.s;if(k)saveRow(k)});
+// Drag & drop: drop photos anywhere on the Placards tab to add them; drop onto an entry to replace it with the new photo
+const imgs=fl=>[...fl].filter(f=>f.type.startsWith('image/')||/\.(jpe?g|png|heic|webp)$/i.test(f.name));
+['dragenter','dragover'].forEach(t=>document.addEventListener(t,e=>{e.preventDefault();if(tab==='p')$('#p').classList.add('drop')}));
+document.addEventListener('dragleave',e=>{if(!e.relatedTarget)$('#p').classList.remove('drop')});
+document.addEventListener('drop',e=>{
+  e.preventDefault();$('#p').classList.remove('drop');
+  const fs=imgs(e.dataTransfer?.files||[]);if(tab!=='p'||!fs.length)return;
+  const c=e.target.closest?.('.c[data-k^="p:"]');
+  if(c){delete log[c.dataset.k];persist();render()} // replace: old entry removed, new photo processed
+  placards(fs);
+});
 $('#f').onchange=e=>{const fs=[...e.target.files];e.target.value='';placards(fs)};
 $('#go').onclick=()=>albums($('#txt').value,$('#fmt').value);
 render();
