@@ -1,5 +1,5 @@
 // Caches the app shell so the PWA opens instantly; network-first so new deploys show up right away.
-const V = '1.1.0'; // keep in sync with VER in index.html
+const V = '1.2.0'; // keep in sync with VER in index.html
 const C = 'art-fetcher-' + V;
 const FILES = ['./', 'index.html', 'manifest.webmanifest', 'icon-192.png', 'icon-512.png', 'apple-touch-icon.png'];
 
